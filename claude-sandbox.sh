@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ============================================================
 # claude-sandbox.sh
-# Docker 격리 환경에서 Claude Code CLI 실행
+# Docker 격리 환경에서 Claude Code CLI 실행 (상주 컨테이너)
 #
 # 사용법:
 #   ./claude-sandbox.sh "프롬프트"                    # 단순 실행
@@ -11,18 +11,22 @@ set -euo pipefail
 #   ./claude-sandbox.sh -w /path/to/project "분석해줘" # 워크스페이스 지정
 #   ./claude-sandbox.sh -i                            # 대화형 모드
 #   ./claude-sandbox.sh -b                            # 빌드만
+#   ./claude-sandbox.sh -s                            # 컨테이너 종료
+#   ./claude-sandbox.sh --status                      # 컨테이너 상태 확인
 # ============================================================
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IMAGE_NAME="claude-sandbox"
-CONTAINER_NAME="claude-sandbox-$$"
+CONTAINER_NAME="claude-sandbox"
 
 # 기본값
 WORKSPACE="${PWD}"
 OUTPUT_FORMAT=""
 INTERACTIVE=false
 BUILD_ONLY=false
-ALLOW_ALL=false
+STOP_CONTAINER=false
+SHOW_STATUS=false
+ALLOW_ALL=true
 ALLOWED_TOOLS=()
 EXTRA_ARGS=()
 
@@ -32,20 +36,25 @@ Usage: claude-sandbox.sh [옵션] [프롬프트]
 
 옵션:
   -w, --workspace DIR     작업 디렉토리 (기본: 현재 디렉토리)
-  -f, --format FORMAT     출력 형식: text, json, stream-json
+  -f, --format FORMAT     출력 형식: text, json, stream-json, stream
   -a, --allow-all         모든 도구 권한 허용
   -t, --allow-tool TOOL   특정 도구 허용 (반복 가능)
   -i, --interactive       대화형 모드 (tty 연결)
   -b, --build             Docker 이미지 빌드만 수행
+  -s, --stop              컨테이너 종료 및 삭제
+  --status                컨테이너 상태 확인
   -h, --help              도움말 표시
 
 예시:
   ./claude-sandbox.sh "이 프로젝트 구조를 분석해줘"
   ./claude-sandbox.sh -f json "package.json 의존성 목록"
+  ./claude-sandbox.sh -f stream "실시간 스트리밍 출력"
   ./claude-sandbox.sh -a "나스닥 top10 분석해줘"
   ./claude-sandbox.sh -t WebSearch -t WebFetch "최신 뉴스 검색"
   ./claude-sandbox.sh -w ~/my-project "테스트 작성해줘"
   ./claude-sandbox.sh -i
+  ./claude-sandbox.sh -s                              # 컨테이너 종료
+  ./claude-sandbox.sh --status                        # 상태 확인
 EOF
   exit 0
 }
@@ -59,6 +68,8 @@ while [[ $# -gt 0 ]]; do
     -t|--allow-tool) ALLOWED_TOOLS+=("$2"); shift 2 ;;
     -i|--interactive) INTERACTIVE=true; shift ;;
     -b|--build)     BUILD_ONLY=true; shift ;;
+    -s|--stop)      STOP_CONTAINER=true; shift ;;
+    --status)       SHOW_STATUS=true; shift ;;
     -h|--help)      usage ;;
     --)             shift; EXTRA_ARGS+=("$@"); break ;;
     -*)             echo "Unknown option: $1"; usage ;;
@@ -66,7 +77,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# 이미지 빌드 (없거나 --build 시)
+# 이미지 빌드
 build_image() {
   echo "==> Docker 이미지 빌드 중..."
   docker build \
@@ -76,6 +87,41 @@ build_image() {
   echo "==> 빌드 완료: ${IMAGE_NAME}"
 }
 
+# 컨테이너 상태 확인
+is_container_running() {
+  docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null | grep -q 'true'
+}
+
+container_exists() {
+  docker inspect "${CONTAINER_NAME}" &>/dev/null
+}
+
+# --status: 상태 출력
+if [[ "${SHOW_STATUS}" == true ]]; then
+  if is_container_running; then
+    echo "==> 컨테이너 실행 중: ${CONTAINER_NAME}"
+    docker inspect -f 'ID: {{.Id | printf "%.12s"}}  시작: {{.State.StartedAt}}' "${CONTAINER_NAME}"
+  elif container_exists; then
+    echo "==> 컨테이너 중지됨: ${CONTAINER_NAME}"
+  else
+    echo "==> 컨테이너 없음"
+  fi
+  exit 0
+fi
+
+# --stop: 컨테이너 종료
+if [[ "${STOP_CONTAINER}" == true ]]; then
+  if container_exists; then
+    echo "==> 컨테이너 종료 중: ${CONTAINER_NAME}"
+    docker rm -f "${CONTAINER_NAME}" &>/dev/null
+    echo "==> 종료 완료"
+  else
+    echo "==> 실행 중인 컨테이너가 없습니다."
+  fi
+  exit 0
+fi
+
+# --build: 빌드만
 if [[ "${BUILD_ONLY}" == true ]]; then
   build_image
   exit 0
@@ -86,82 +132,86 @@ if ! docker image inspect "${IMAGE_NAME}" &>/dev/null; then
   build_image
 fi
 
-# Claude 인증 정보 확인
-CLAUDE_CONFIG_DIR="${HOME}/.claude"
-CLAUDE_CONFIG_JSON="${HOME}/.claude.json"
-if [[ ! -d "${CLAUDE_CONFIG_DIR}" ]]; then
-  echo "Error: ${CLAUDE_CONFIG_DIR} 가 없습니다."
-  echo "먼저 호스트에서 'claude login' 을 실행해주세요."
-  exit 1
-fi
-if [[ ! -f "${CLAUDE_CONFIG_JSON}" ]]; then
-  echo "Error: ${CLAUDE_CONFIG_JSON} 가 없습니다."
-  echo "먼저 호스트에서 'claude login' 을 실행해주세요."
-  exit 1
-fi
-
-# 대화형 여부에 따라 마운트 모드 결정
-if [[ "${INTERACTIVE}" == true ]]; then
-  MOUNT_MODE="rw"
-else
-  MOUNT_MODE="ro"
-fi
-
-# Docker 실행 인자 구성
-DOCKER_ARGS=(
-  run --rm
-  --name "${CONTAINER_NAME}"
-  --platform linux/arm64
-  --network host
-  -v "${CLAUDE_CONFIG_DIR}:/home/claude/.claude:${MOUNT_MODE}"
-  -v "${CLAUDE_CONFIG_JSON}:/home/claude/.claude.json:${MOUNT_MODE}"
-  -v "${WORKSPACE}:/workspace"
-  --memory=4g
-  --memory-swap=4g
-  -e "NODE_OPTIONS=--max-old-space-size=3072"
-)
-
-# 인증 토큰 전달 (CLAUDE_TOKEN 환경변수 또는 .claude-token 파일)
+# 인증 토큰 확인 (선택사항 - 없으면 컨테이너 안에서 claude login 필요)
 TOKEN_FILE="${SCRIPT_DIR}/.claude-token"
+TOKEN_ENV=()
 if [[ -n "${CLAUDE_TOKEN:-}" ]]; then
-  DOCKER_ARGS+=(-e "ANTHROPIC_API_KEY=${CLAUDE_TOKEN}")
+  TOKEN_ENV=(-e "ANTHROPIC_API_KEY=${CLAUDE_TOKEN}")
 elif [[ -f "${TOKEN_FILE}" ]]; then
-  DOCKER_ARGS+=(-e "ANTHROPIC_API_KEY=$(cat "${TOKEN_FILE}")")
+  TOKEN_ENV=(-e "ANTHROPIC_API_KEY=$(cat "${TOKEN_FILE}")")
 fi
+
+# ── 컨테이너가 없으면 생성 ──────────────────────────────────
+ensure_container() {
+  if is_container_running; then
+    return 0
+  fi
+
+  # 중지된 컨테이너가 남아있으면 삭제
+  if container_exists; then
+    docker rm -f "${CONTAINER_NAME}" &>/dev/null
+  fi
+
+  echo "==> 샌드박스 컨테이너 시작: ${CONTAINER_NAME}"
+  docker run -d \
+    --name "${CONTAINER_NAME}" \
+    --platform linux/arm64 \
+    --network host \
+    -v "${WORKSPACE}:/workspace" \
+    --memory=4g \
+    --memory-swap=4g \
+    -e "NODE_OPTIONS=--max-old-space-size=3072" \
+    "${TOKEN_ENV[@]+"${TOKEN_ENV[@]}"}" \
+    --entrypoint tail \
+    "${IMAGE_NAME}" \
+    -f /dev/null > /dev/null
+
+  echo "==> 컨테이너 준비 완료"
+  echo "==> 로그인이 필요하면: ./claude-sandbox.sh -i 후 'claude login' 실행"
+}
+
+# ── 대화형 모드 ─────────────────────────────────────────────
+if [[ "${INTERACTIVE}" == true ]]; then
+  ensure_container
+  docker exec -it "${CONTAINER_NAME}" bash
+  exit 0
+fi
+
+# ── 비대화형 모드 ───────────────────────────────────────────
+if [[ ${#EXTRA_ARGS[@]} -eq 0 ]]; then
+  echo "Error: 프롬프트를 입력하세요. (대화형 모드: -i 옵션)"
+  exit 1
+fi
+
+ensure_container
 
 # Claude CLI 인자 구성
-CLAUDE_ARGS=()
+CLAUDE_ARGS=(-p "${EXTRA_ARGS[*]}")
 
-if [[ "${INTERACTIVE}" == true ]]; then
-  # 대화형 모드: bash로 진입 (claude login, claude 등 직접 실행)
-  DOCKER_ARGS+=(-it --entrypoint bash)
-else
-  # 비대화형 모드
-  if [[ ${#EXTRA_ARGS[@]} -eq 0 ]]; then
-    echo "Error: 프롬프트를 입력하세요. (대화형 모드: -i 옵션)"
-    exit 1
-  fi
-  CLAUDE_ARGS+=(-p "${EXTRA_ARGS[*]}")
+STREAM_TEXT=false
+if [[ "${OUTPUT_FORMAT}" == "stream" ]]; then
+  STREAM_TEXT=true
+  OUTPUT_FORMAT="stream-json"
+fi
 
-  if [[ -n "${OUTPUT_FORMAT}" ]]; then
-    CLAUDE_ARGS+=(--output-format "${OUTPUT_FORMAT}")
-    # stream-json은 --verbose 필요
-    if [[ "${OUTPUT_FORMAT}" == "stream-json" ]]; then
-      CLAUDE_ARGS+=(--verbose)
-    fi
-  fi
-
-  # 도구 권한 설정
-  if [[ "${ALLOW_ALL}" == true ]]; then
-    CLAUDE_ARGS+=(--permission-mode auto)
-  elif [[ ${#ALLOWED_TOOLS[@]} -gt 0 ]]; then
-    CLAUDE_ARGS+=(--allowed-tools "${ALLOWED_TOOLS[*]}")
+if [[ -n "${OUTPUT_FORMAT}" ]]; then
+  CLAUDE_ARGS+=(--output-format "${OUTPUT_FORMAT}")
+  if [[ "${OUTPUT_FORMAT}" == "stream-json" ]]; then
+    CLAUDE_ARGS+=(--verbose --include-partial-messages)
   fi
 fi
 
-# 실행
-if [[ ${#CLAUDE_ARGS[@]} -gt 0 ]]; then
-  docker "${DOCKER_ARGS[@]}" "${IMAGE_NAME}" "${CLAUDE_ARGS[@]}"
+if [[ "${ALLOW_ALL}" == true ]]; then
+  CLAUDE_ARGS+=(--dangerously-skip-permissions)
+elif [[ ${#ALLOWED_TOOLS[@]} -gt 0 ]]; then
+  CLAUDE_ARGS+=(--allowed-tools "${ALLOWED_TOOLS[*]}")
+fi
+
+# 실행 (docker exec로 기존 컨테이너에 명령 전달)
+if [[ "${STREAM_TEXT}" == true ]]; then
+  docker exec "${CONTAINER_NAME}" claude "${CLAUDE_ARGS[@]}" 2>/dev/null \
+    | jq --unbuffered -rj 'select(.type=="stream_event") | .event | select(.type=="content_block_delta") | .delta | select(.type=="text_delta") | .text'
+  echo
 else
-  docker "${DOCKER_ARGS[@]}" "${IMAGE_NAME}"
+  docker exec "${CONTAINER_NAME}" claude "${CLAUDE_ARGS[@]}"
 fi
