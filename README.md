@@ -1,83 +1,102 @@
-# ask-claude.sh
+# claude-code-sandbox
 
-Claude Code CLI를 간편하게 사용하기 위한 래퍼 스크립트.
+Docker 격리 환경에서 Claude Code CLI를 안전하게 실행하기 위한 도구 모음.
 
-## 설치
-
-```bash
-chmod +x ./sandbox/ask-claude.sh
-
-# (선택) PATH에 추가
-ln -s "$(pwd)/sandbox/ask-claude.sh" /usr/local/bin/ask-claude
-```
-
-## 사용법
-
-### 1. 직접 질문
-
-```bash
-./sandbox/ask-claude.sh "나스닥 top10 종목 알려줘"
-./sandbox/ask-claude.sh "파이썬으로 피보나치 함수 짜줘"
-```
-
-### 2. 파이프 입력
-
-```bash
-echo "1+1은?" | ./sandbox/ask-claude.sh
-cat question.txt | ./sandbox/ask-claude.sh
-```
-
-### 3. 대화형 모드 (REPL)
-
-연속으로 질문하고 싶을 때 사용. `quit` 또는 `exit`로 종료.
-
-```bash
-./sandbox/ask-claude.sh -r
-```
+## 구성
 
 ```
-🔮 Claude에게 질문하세요 (quit으로 종료)
-
-❓ > 리액트 useEffect 설명해줘
-(응답...)
-
-❓ > quit
+├── claude-sandbox.sh   # Docker 컨테이너에서 Claude Code 실행
+├── ask-claude.sh       # Claude Code CLI 래퍼 (스트리밍 출력)
+├── claude-batch.sh     # 여러 프롬프트를 순차/병렬로 일괄 실행
+├── Dockerfile          # Claude Code 격리 환경 이미지
+└── docs/               # Claude Code 내부 구조 분석 문서
 ```
-
-### 4. 프롬프트 모드
-
-인자 없이 실행하면 질문을 입력받음.
-
-```bash
-./sandbox/ask-claude.sh
-❓ 질문: 도커 컨테이너 목록 보는 명령어는?
-```
-
-## 옵션
-
-| 옵션 | 설명 |
-|------|------|
-| `-r`, `--repl` | 대화형 모드 (반복 질문) |
-| `-h`, `--help` | 도움말 출력 |
-
-## 환경변수
-
-| 변수 | 기본값 | 설명 |
-|------|--------|------|
-| `SANDBOX` | `claude` | 사용할 CLI 명령어 |
-| `PROJECT` | 현재 디렉토리 | 프로젝트 경로 |
-
-```bash
-# 예시: 다른 CLI 명령어 사용
-SANDBOX=/usr/local/bin/claude ./sandbox/ask-claude.sh "질문"
-```
-
-## 특징
-
-- 실시간 스트리밍 출력 (토큰 단위로 응답이 바로 표시됨)
-- `jq` 기반 stream-json 파싱
 
 ## 요구사항
 
-- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) 설치 필요
-- `jq` 설치 필요 (`brew install jq`)
+- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) 설치
+- Docker (sandbox 모드 사용 시)
+- `jq` (`brew install jq`)
+
+## 사용법
+
+### 1. Docker Sandbox 실행 (`claude-sandbox.sh`)
+
+호스트와 격리된 Docker 컨테이너에서 Claude Code를 실행합니다. 워크스페이스는 읽기 전용으로 마운트되며, 인증 정보는 호스트의 `~/.claude`에서 자동 전달됩니다.
+
+```bash
+# 프롬프트 실행
+./claude-sandbox.sh "이 프로젝트 구조를 분석해줘"
+
+# JSON 출력
+./claude-sandbox.sh -f json "package.json 의존성 목록"
+
+# 워크스페이스 지정
+./claude-sandbox.sh -w ~/my-project "테스트 작성해줘"
+
+# 모든 도구 권한 허용
+./claude-sandbox.sh -a "나스닥 top10 분석해줘"
+
+# 특정 도구만 허용
+./claude-sandbox.sh -t WebSearch -t WebFetch "최신 뉴스 검색"
+
+# 대화형 모드 (bash 진입)
+./claude-sandbox.sh -i
+
+# 이미지 빌드만
+./claude-sandbox.sh -b
+```
+
+### 2. 간편 질문 (`ask-claude.sh`)
+
+Claude Code CLI를 직접 호출하는 경량 래퍼. 실시간 스트리밍 출력을 지원합니다.
+
+```bash
+# 직접 질문
+./ask-claude.sh "파이썬으로 피보나치 함수 짜줘"
+
+# 파이프 입력
+cat question.txt | ./ask-claude.sh
+
+# 대화형 모드 (반복 질문, quit으로 종료)
+./ask-claude.sh -r
+```
+
+### 3. 배치 실행 (`claude-batch.sh`)
+
+프롬프트 파일을 읽어 순차 또는 병렬로 일괄 실행합니다.
+
+```bash
+# prompts.txt 작성 (한 줄에 하나의 프롬프트)
+echo "이 코드를 분석해줘" > prompts.txt
+echo "테스트를 작성해줘" >> prompts.txt
+
+# 순차 실행
+./claude-batch.sh prompts.txt
+
+# 3개 병렬 실행 + 결과 저장
+./claude-batch.sh -p 3 -o results/ prompts.txt
+```
+
+## 인증
+
+호스트에서 먼저 `claude login`을 완료해야 합니다. Sandbox는 `~/.claude`와 `~/.claude.json`을 컨테이너에 마운트합니다.
+
+API 키를 직접 사용할 경우:
+
+```bash
+# 환경변수
+CLAUDE_TOKEN=sk-xxx ./claude-sandbox.sh "질문"
+
+# 또는 파일
+echo "sk-xxx" > .claude-token
+./claude-sandbox.sh "질문"
+```
+
+## docs/
+
+`docs/` 디렉토리에는 Claude Code의 내부 구조를 분석한 문서가 포함되어 있습니다:
+
+- 플러그인, 스킬, 훅, 에이전트 시스템
+- 설정 및 보안 모델
+- CI/CD 자동화 패턴
